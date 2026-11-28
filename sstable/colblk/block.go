@@ -292,9 +292,14 @@ func DecodeColumn[V any](
 		panic(errors.AssertionFailedf("column %d is type %s; not %s", col, dt, dataType))
 	}
 	// Decode only this page and its addressable trailing byte, rather than
-	// allowing unchecked column readers to reach into subsequent pages.
+	// allowing unchecked column readers to reach into subsequent pages. Limit
+	// the capacity as well as the length so that a decoder cannot reslice past
+	// the trailing byte. Init proved that this byte lies within the block; it
+	// only gives an empty column a valid address, and the decoded column must
+	// still end exactly at the end of its page.
 	end := d.pageStart(col + 1)
-	v, endOffset := decodeFunc(d.data[:uint64(end)+1], d.pageStart(col), rows)
+	limit := uint64(end) + 1
+	v, endOffset := decodeFunc(d.data[:limit:limit], d.pageStart(col), rows)
 	if endOffset != end {
 		panic(errors.AssertionFailedf("column %d decoded to offset %d; expected %d", col, endOffset, end))
 	}
