@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"io"
 	"iter"
+	"math"
 	"slices"
 	"sort"
 	"unsafe"
@@ -1691,13 +1692,19 @@ func (i *Iter) Describe(tp treeprinter.Node, fmtKV DescribeKV) {
 // reducing duplication is difficult due to the blockIter being performance
 // critical. RawIter must only be used for blocks where the value is
 // stored together with the key.
+//
+// RawIter is used for small metadata blocks (e.g. the metaindex and properties
+// blocks), so unlike Iter it decodes blocks using bounds-checked accesses. Init
+// validates the block's structure (see validateRawBlock), so that a malformed
+// block results in a corruption error rather than a panic. The block must not
+// be modified while the iterator is in use; if it is, accesses remain confined
+// to the block's entries, but may panic.
 type RawIter struct {
 	cmp         base.Compare
 	offset      offsetInBlock
 	nextOffset  offsetInBlock
 	restarts    offsetInBlock
 	numRestarts int32
-	ptr         unsafe.Pointer
 	data        []byte
 	key, val    []byte
 	ikey        base.InternalKey
@@ -1711,17 +1718,25 @@ func NewRawIter(cmp base.Compare, block []byte) (*RawIter, error) {
 	return i, i.Init(cmp, block)
 }
 
-// Init initializes the raw block iterator.
+// Init initializes the raw block iterator, returning a corruption error if the
+// block is malformed.
 func (i *RawIter) Init(cmp base.Compare, blk []byte) error {
-	numRestarts := int32(binary.LittleEndian.Uint32(blk[len(blk)-4:]))
-	if numRestarts == 0 {
-		return base.CorruptionErrorf("pebble/table: invalid table (block has no restart points)")
+	if err := validateRawBlock(blk); err != nil {
+		// Leave the iterator empty, so that it is safe to use even if the error
+		// is ignored.
+		i.restarts, i.numRestarts = 0, 0
+		i.offset, i.nextOffset = 0, 0
+		i.data = nil
+		i.clearCache()
+		return err
 	}
+	numRestarts := int32(binary.LittleEndian.Uint32(blk[len(blk)-4:]))
 	i.cmp = cmp
 	i.restarts = offsetInBlock(len(blk)) - 4*(1+offsetInBlock(numRestarts))
 	i.numRestarts = numRestarts
-	i.ptr = unsafe.Pointer(&blk[0])
-	i.data = blk
+	i.offset, i.nextOffset = 0, 0
+	// Clip the capacity so that no access can reach beyond the provided block.
+	i.data = blk[:len(blk):len(blk)]
 	if i.key == nil {
 		i.key = make([]byte, 0, 256)
 	} else {
@@ -1732,16 +1747,34 @@ func (i *RawIter) Init(cmp base.Compare, blk []byte) error {
 	return nil
 }
 
+// entries returns the region of the block containing the entries, clipped so
+// that it cannot be resliced into the restart points.
+func (i *RawIter) entries() []byte {
+	return i.data[:i.restarts:i.restarts]
+}
+
+// entryHeader decodes the header of the entry at the given offset, which must
+// be the offset of an entry in a block validated by validateRawBlock. The
+// entry's key and value are checked to lie within the entries, so callers may
+// compute their bounds as ints.
+func (i *RawIter) entryHeader(offset offsetInBlock) rawEntryHeader {
+	entries := i.entries()
+	h, ok := decodeRawEntryHeader(entries, int(offset))
+	if !ok || uint64(h.keyStart)+uint64(h.unshared)+uint64(h.valueLen) > uint64(len(entries)) {
+		panic(errors.AssertionFailedf("pebble/table: malformed block entry at offset %d", errors.Safe(offset)))
+	}
+	return h
+}
+
 func (i *RawIter) readEntry() {
-	ptr := unsafe.Pointer(uintptr(i.ptr) + uintptr(i.offset))
-	shared, ptr := decodeVarint(ptr)
-	unshared, ptr := decodeVarint(ptr)
-	value, ptr := decodeVarint(ptr)
-	i.key = append(i.key[:shared], unsafe.Slice((*byte)(ptr), int(unshared))...)
+	h := i.entryHeader(i.offset)
+	entries := i.entries()
+	keyEnd := h.keyStart + int(h.unshared)
+	valEnd := keyEnd + int(h.valueLen)
+	i.key = append(i.key[:h.shared], entries[h.keyStart:keyEnd]...)
 	i.key = i.key[:len(i.key):len(i.key)]
-	ptr = unsafe.Add(ptr, unshared)
-	i.val = unsafe.Slice((*byte)(ptr), int(value))
-	i.nextOffset = offsetInBlock(uintptr(ptr)-uintptr(i.ptr)) + offsetInBlock(value)
+	i.val = entries[keyEnd:valEnd:valEnd]
+	i.nextOffset = offsetInBlock(valEnd)
 }
 
 func (i *RawIter) loadEntry() {
@@ -1755,18 +1788,12 @@ func (i *RawIter) clearCache() {
 }
 
 func (i *RawIter) cacheEntry() {
-	var valStart offsetInBlock
-	valSize := uint32(len(i.val))
-	if valSize > 0 {
-		valStart = offsetInBlock(uintptr(unsafe.Pointer(&i.val[0])) - uintptr(i.ptr))
-	}
-
 	i.cached = append(i.cached, blockEntry{
 		offset:   i.offset,
 		keyStart: offsetInBlock(len(i.cachedBuf)),
 		keyEnd:   offsetInBlock(len(i.cachedBuf) + len(i.key)),
-		valStart: valStart,
-		valSize:  valSize,
+		valStart: i.nextOffset - offsetInBlock(len(i.val)),
+		valSize:  uint32(len(i.val)),
 	})
 	i.cachedBuf = append(i.cachedBuf, i.key...)
 }
@@ -1774,18 +1801,18 @@ func (i *RawIter) cacheEntry() {
 // SeekGE repositions the iterator to point to the first KV with a user key
 // greater than or equal to key. It returns whether the iterator is valid.
 func (i *RawIter) SeekGE(key []byte) bool {
+	i.offset = 0
+	if i.restarts == 0 {
+		// The block is empty.
+		return false
+	}
 	// Find the index of the smallest restart point whose key is > the key
 	// sought; index will be numRestarts if there is no such restart point.
-	i.offset = 0
 	index := sort.Search(int(i.numRestarts), func(j int) bool {
-		offset := int32(binary.LittleEndian.Uint32(i.data[int(i.restarts)+4*j:]))
-		// For a restart point, there are 0 bytes shared with the previous key.
-		// The varint encoding of 0 occupies 1 byte.
-		ptr := unsafe.Add(i.ptr, offset+1)
-		// Decode the key at that restart point, and compare it to the key sought.
-		v1, ptr := decodeVarint(ptr)
-		_, ptr = decodeVarint(ptr)
-		s := unsafe.Slice((*byte)(ptr), int(v1))
+		// For a restart point, there are 0 bytes shared with the previous key,
+		// so the unshared bytes are the full key.
+		h := i.entryHeader(i.getRestart(j))
+		s := i.entries()[h.keyStart : h.keyStart+int(h.unshared)]
 		return i.cmp(key, s) < 0
 	})
 
@@ -1794,7 +1821,7 @@ func (i *RawIter) SeekGE(key []byte) bool {
 	// 0, then all keys in this block are larger than the key sought, and offset
 	// remains at zero.
 	if index > 0 {
-		i.offset = offsetInBlock(binary.LittleEndian.Uint32(i.data[int(i.restarts)+4*(index-1):]))
+		i.offset = i.getRestart(index - 1)
 	}
 	i.loadEntry()
 
@@ -1811,15 +1838,25 @@ func (i *RawIter) SeekGE(key []byte) bool {
 // block, returning whether or not the iterator is still valid.
 func (i *RawIter) First() bool {
 	i.offset = 0
+	if !i.Valid() {
+		// The block is empty.
+		return false
+	}
 	i.loadEntry()
-	return i.Valid()
+	return true
 }
 
 // Last repositions the iterator so that it is pointing to the last key in the
 // block, returning whether or not the iterator is still valid.
 func (i *RawIter) Last() bool {
+	if i.restarts == 0 {
+		// The block is empty.
+		i.offset = -1
+		i.nextOffset = 0
+		return false
+	}
 	// Seek forward from the last restart point.
-	i.offset = offsetInBlock(binary.LittleEndian.Uint32(i.data[i.restarts+4*offsetInBlock(i.numRestarts-1):]))
+	i.offset = i.getRestart(int(i.numRestarts) - 1)
 
 	i.readEntry()
 	i.clearCache()
@@ -1838,6 +1875,13 @@ func (i *RawIter) Last() bool {
 // Next repositions the iterator one step forward, returning whether or not the
 // iterator is still valid.
 func (i *RawIter) Next() bool {
+	if len(i.cached) > 0 {
+		// We may be switching from reverse iteration, in which case i.key is not
+		// the key at the current position. readEntry decodes the next key
+		// relative to i.key, so reset it.
+		i.key = append(i.key[:0:0], i.ikey.UserKey...)
+		i.clearCache()
+	}
 	i.offset = i.nextOffset
 	if !i.Valid() {
 		return false
@@ -1853,13 +1897,14 @@ func (i *RawIter) Prev() bool {
 		i.nextOffset = i.offset
 		e := &i.cached[n-1]
 		i.offset = e.offset
-		i.val = unsafe.Slice((*byte)(unsafe.Add(i.ptr, e.valStart)), int(e.valSize))
+		valEnd := e.valStart + offsetInBlock(e.valSize)
+		i.val = i.entries()[e.valStart:valEnd:valEnd]
 		i.ikey.UserKey = i.cachedBuf[e.keyStart:e.keyEnd]
 		i.cached = i.cached[:n]
 		return true
 	}
 
-	if i.offset == 0 {
+	if i.offset <= 0 {
 		i.offset = -1
 		i.nextOffset = 0
 		return false
@@ -1867,12 +1912,11 @@ func (i *RawIter) Prev() bool {
 
 	targetOffset := i.offset
 	index := sort.Search(int(i.numRestarts), func(j int) bool {
-		offset := offsetInBlock(binary.LittleEndian.Uint32(i.data[int(i.restarts)+4*j:]))
-		return offset >= targetOffset
+		return i.getRestart(j) >= targetOffset
 	})
 	i.offset = 0
 	if index > 0 {
-		i.offset = offsetInBlock(binary.LittleEndian.Uint32(i.data[int(i.restarts)+4*(index-1):]))
+		i.offset = i.getRestart(index - 1)
 	}
 
 	i.readEntry()
@@ -1933,15 +1977,15 @@ func (i *RawIter) isRestartPoint() bool {
 func (i *RawIter) Describe(tp treeprinter.Node, fmtKV DescribeKV) {
 	var buf bytes.Buffer
 	for valid := i.First(); valid; valid = i.Next() {
+		h := i.entryHeader(i.offset)
 		enc := KVEncoding{
-			IsRestart: i.isRestartPoint(),
-			Offset:    i.offset,
-			Length:    int32(i.nextOffset - i.offset),
+			IsRestart:   i.isRestartPoint(),
+			Offset:      i.offset,
+			Length:      int32(i.nextOffset - i.offset),
+			KeyShared:   h.shared,
+			KeyUnshared: h.unshared,
+			ValueLen:    h.valueLen,
 		}
-		ptr := unsafe.Add(i.ptr, i.offset)
-		enc.KeyShared, ptr = decodeVarint(ptr)
-		enc.KeyUnshared, ptr = decodeVarint(ptr)
-		enc.ValueLen, _ = decodeVarint(ptr)
 		buf.Reset()
 		fmtKV(&buf, &i.ikey, i.val, enc)
 		if i.isRestartPoint() {
@@ -1964,6 +2008,135 @@ func (i *RawIter) All() iter.Seq2[[]byte, []byte] {
 			if !yield(i.Key().UserKey, i.Value()) {
 				return
 			}
+		}
+	}
+}
+
+// validateRawBlock checks the structure of a block read by RawIter. It verifies
+// that:
+//   - the restart point count is non-zero and the restart points fit within
+//     the block;
+//   - the entries exactly fill the space preceding the restart points, and each
+//     entry's lengths are varints of at most 5 bytes that fit in a uint32;
+//   - each entry shares at most as many key bytes as the preceding key's
+//     length;
+//   - the restart points are increasing and each is the offset of an entry that
+//     shares no key bytes, except that an empty block has a single restart
+//     point at offset 0 (as encoded by Writer.Finish).
+//
+// Blocks read by RawIter are written by Writer.AddRaw, which never sets the
+// high bit of a restart point (see setHasSameKeyPrefixRestartMask), so restart
+// points are interpreted as plain uint32 offsets.
+func validateRawBlock(blk []byte) error {
+	if len(blk) < 4 {
+		return base.CorruptionErrorf("pebble/table: invalid table (block length %d)", errors.Safe(len(blk)))
+	}
+	numRestarts := uint64(binary.LittleEndian.Uint32(blk[len(blk)-4:]))
+	if numRestarts == 0 {
+		return base.CorruptionErrorf("pebble/table: invalid table (block has no restart points)")
+	}
+	if numRestarts > math.MaxInt32 || 4*(numRestarts+1) > uint64(len(blk)) {
+		return base.CorruptionErrorf("pebble/table: invalid table (block length %d has %d restart points)",
+			errors.Safe(len(blk)), errors.Safe(numRestarts))
+	}
+	restarts := len(blk) - 4*int(numRestarts+1)
+	if restarts == 0 {
+		if numRestarts != 1 || binary.LittleEndian.Uint32(blk) != 0 {
+			return base.CorruptionErrorf("pebble/table: invalid table (empty block with %d restart points)",
+				errors.Safe(numRestarts))
+		}
+		return nil
+	}
+	entries := blk[:restarts]
+	restartPoints := blk[restarts : len(blk)-4]
+	// nextRestart is the index of the next restart point to be matched with an
+	// entry offset.
+	nextRestart := 0
+	var offset int
+	// prevKeyLen is the length of the preceding entry's key. It is computed in
+	// 64 bits, though it cannot exceed the total length of the unshared key
+	// bytes, which are disjoint ranges of the entries.
+	var prevKeyLen uint64
+	for offset < restarts {
+		isRestart := false
+		if nextRestart < int(numRestarts) {
+			r := uint64(binary.LittleEndian.Uint32(restartPoints[4*nextRestart:]))
+			if r == uint64(offset) {
+				isRestart = true
+				nextRestart++
+			} else if r < uint64(offset) {
+				return base.CorruptionErrorf("pebble/table: invalid table (restart point %d at offset %d is not at an entry)",
+					errors.Safe(nextRestart), errors.Safe(r))
+			}
+		}
+		h, ok := decodeRawEntryHeader(entries, offset)
+		if !ok {
+			return base.CorruptionErrorf("pebble/table: invalid table (malformed block entry at offset %d)",
+				errors.Safe(offset))
+		}
+		if uint64(h.shared) > prevKeyLen || (isRestart && h.shared != 0) {
+			return base.CorruptionErrorf("pebble/table: invalid table (block entry at offset %d shares %d key bytes)",
+				errors.Safe(offset), errors.Safe(h.shared))
+		}
+		end := uint64(h.keyStart) + uint64(h.unshared) + uint64(h.valueLen)
+		if end > uint64(restarts) {
+			return base.CorruptionErrorf("pebble/table: invalid table (block entry at offset %d ends at %d, past %d)",
+				errors.Safe(offset), errors.Safe(end), errors.Safe(restarts))
+		}
+		prevKeyLen = uint64(h.shared) + uint64(h.unshared)
+		offset = int(end)
+	}
+	if nextRestart != int(numRestarts) {
+		return base.CorruptionErrorf("pebble/table: invalid table (restart point %d is not at an entry)",
+			errors.Safe(nextRestart))
+	}
+	return nil
+}
+
+// rawEntryHeader holds the decoded header of a block entry.
+type rawEntryHeader struct {
+	shared, unshared, valueLen uint32
+	// keyStart is the offset of the entry's unshared key bytes.
+	keyStart int
+}
+
+// decodeRawEntryHeader decodes the header of the entry at entries[offset:],
+// returning ok=false if the header does not fit in entries or a length does
+// not fit in a uint32.
+func decodeRawEntryHeader(entries []byte, offset int) (h rawEntryHeader, ok bool) {
+	if h.shared, offset, ok = decodeVarintChecked(entries, offset); !ok {
+		return h, false
+	}
+	if h.unshared, offset, ok = decodeVarintChecked(entries, offset); !ok {
+		return h, false
+	}
+	if h.valueLen, offset, ok = decodeVarintChecked(entries, offset); !ok {
+		return h, false
+	}
+	h.keyStart = offset
+	return h, true
+}
+
+// decodeVarintChecked decodes a varint-encoded uint32 of at most 5 bytes at
+// data[offset:], returning the value and the offset following it. It returns
+// ok=false if the varint extends past the end of data or does not fit in a
+// uint32.
+func decodeVarintChecked(data []byte, offset int) (v uint32, next int, ok bool) {
+	for shift := uint(0); ; shift += 7 {
+		if offset < 0 || offset >= len(data) {
+			return 0, 0, false
+		}
+		b := data[offset]
+		offset++
+		if shift == 28 {
+			if b > 0x0f {
+				return 0, 0, false
+			}
+			return v | uint32(b)<<28, offset, true
+		}
+		v |= uint32(b&0x7f) << shift
+		if b < 0x80 {
+			return v, offset, true
 		}
 	}
 }

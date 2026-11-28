@@ -290,7 +290,11 @@ func (l *Layout) Describe(
 						offset += length
 					}
 				} else {
-					iter, _ := rowblk.NewRawIter(r.Comparer.Compare, h.BlockData())
+					var iter *rowblk.RawIter
+					iter, err = rowblk.NewRawIter(r.Comparer.Compare, h.BlockData())
+					if err != nil {
+						return err
+					}
 					iter.Describe(tpNode, func(w io.Writer, key *base.InternalKey, value []byte, enc rowblk.KVEncoding) {
 						fmt.Fprintf(w, "%05d    %s (%d)", enc.Offset, key.UserKey, enc.Length)
 					})
@@ -335,7 +339,11 @@ func (l *Layout) Describe(
 							i, key, bh.Offset, bh.Length, vbihStr)
 					}
 				} else {
-					iter, _ := rowblk.NewRawIter(r.Comparer.Compare, h.BlockData())
+					var iter *rowblk.RawIter
+					iter, err = rowblk.NewRawIter(r.Comparer.Compare, h.BlockData())
+					if err != nil {
+						return err
+					}
 					iter.Describe(tpNode, func(w io.Writer, key *base.InternalKey, value []byte, enc rowblk.KVEncoding) {
 						var bh block.Handle
 						var n int
