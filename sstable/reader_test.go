@@ -1597,6 +1597,61 @@ func TestReaderChecksumErrors(t *testing.T) {
 	}
 }
 
+// TestReaderMalformedMetaindex tests that a malformed row-oriented metaindex
+// block with a valid checksum results in a corruption error when the table is
+// opened, and that a malformed properties block fails to decode.
+func TestReaderMalformedMetaindex(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+	mem := vfs.NewMem()
+	f, err := mem.Create("test", vfs.WriteCategoryUnspecified)
+	require.NoError(t, err)
+	w := NewWriter(objstorageprovider.NewFileWritable(f), WriterOptions{
+		TableFormat: TableFormatPebblev4,
+		Compression: block.NoCompression,
+		Checksum:    block.ChecksumTypeCRC32c,
+	})
+	require.NoError(t, w.Set([]byte("a"), []byte("a")))
+	require.NoError(t, w.Close())
+
+	f, err = mem.Open("test")
+	require.NoError(t, err)
+	r, err := newReader(f, ReaderOptions{})
+	require.NoError(t, err)
+	layout, err := r.Layout()
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+
+	f, err = mem.Open("test")
+	require.NoError(t, err)
+	data, err := io.ReadAll(f)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	// Set the restart point count to a value that does not fit in the block, and
+	// recompute the checksum.
+	bh := layout.MetaIndex
+	binary.LittleEndian.PutUint32(data[bh.Offset+bh.Length-4:], math.MaxUint32)
+	trailer := data[bh.Offset+bh.Length:]
+	var c block.Checksummer
+	c.Init(block.ChecksumTypeCRC32c)
+	binary.LittleEndian.PutUint32(trailer[1:], c.Checksum(data[bh.Offset:bh.Offset+bh.Length], trailer[0]))
+
+	f, err = mem.Create("corrupted", vfs.WriteCategoryUnspecified)
+	require.NoError(t, err)
+	_, err = f.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	f, err = mem.Open("corrupted")
+	require.NoError(t, err)
+	_, err = newReader(f, ReaderOptions{})
+	require.True(t, base.IsCorruptionError(err), "%v", err)
+	require.Regexp(t, `restart points`, err)
+
+	// Row-oriented properties blocks are validated the same way.
+	_, err = decodePropertiesBlock(TableFormatPebblev4, []byte{0x80, 0, 0, 0, 0, 1, 0, 0, 0})
+	require.True(t, base.IsCorruptionError(err), "%v", err)
+}
+
 func TestValidateBlockChecksums(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	seed := uint64(time.Now().UnixNano())
