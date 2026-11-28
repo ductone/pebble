@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"sync"
 	"unsafe"
@@ -228,10 +229,27 @@ type KeyspanDecoder struct {
 	values   RawBytes
 }
 
-// Init initializes the keyspan decoder with the given block data.
+// Init initializes the keyspan decoder with the given block data. Init panics
+// if the block is malformed; InitKeyspanBlockMetadata converts the panic into a
+// corruption error.
 func (d *KeyspanDecoder) Init(data []byte) {
-	d.boundaryKeysCount = binary.LittleEndian.Uint32(data[:4])
+	// BlockDecoder.Init proves that the block is long enough to hold the
+	// keyspan header before the boundary key count is read from it.
 	d.blockDecoder.Init(data, keyspanHeaderSize)
+	d.boundaryKeysCount = binary.LittleEndian.Uint32(data[:keyspanHeaderSize])
+	rows := d.blockDecoder.header.Rows
+	// Column decoders and iterators convert both counts to int, which may be
+	// 32 bits. Reject counts that do not fit before decoding any column.
+	if uint64(d.boundaryKeysCount) > math.MaxInt || uint64(rows) > math.MaxInt {
+		panic(errors.AssertionFailedf("keyspan block counts overflow int: %d boundary keys, %d keys",
+			d.boundaryKeysCount, rows))
+	}
+	// KeyspanBlockWriter.Finish emits exactly five columns. Column decoding
+	// bounds each column by the next column's start, and the last column by
+	// the block's trailing byte only if no further columns follow.
+	if cols := d.blockDecoder.header.Columns; cols != keyspanColumnCount {
+		panic(errors.AssertionFailedf("keyspan block has %d columns; expected %d", cols, keyspanColumnCount))
+	}
 	// The boundary key columns have a different number of rows than the other
 	// columns, so we call DecodeColumn directly, taking care to pass in
 	// rows=r.boundaryKeysCount.
@@ -239,26 +257,47 @@ func (d *KeyspanDecoder) Init(data []byte) {
 		int(d.boundaryKeysCount), DataTypeBytes, DecodeRawBytes)
 	d.boundaryKeyIndices = DecodeColumn(&d.blockDecoder, keyspanColBoundaryKeyIndices,
 		int(d.boundaryKeysCount), DataTypeUint, DecodeUnsafeUints)
-	// Boundary indices feed unchecked trailer, suffix and value accessors.
-	// Check their bounds and ordering before making the decoder available.
-	count := int(d.boundaryKeysCount)
-	if d.boundaryKeyIndices.width == 0 && count > 1 {
-		// A constant index needs only one bounds check.
-		count = 1
-	}
-	var prev uint64
-	for i := range count {
-		idx := d.boundaryKeyIndices.At(i)
-		if idx < prev || idx > uint64(d.blockDecoder.header.Rows) {
-			panic(errors.AssertionFailedf("keyspan boundary index %d is outside [previous %d, rows %d]: %d",
-				i, prev, d.blockDecoder.header.Rows, idx))
-		}
-		prev = idx
-	}
+	d.validateBoundaryKeyIndices()
 
 	d.trailers = d.blockDecoder.Uints(keyspanColTrailers)
 	d.suffixes = d.blockDecoder.RawBytes(keyspanColSuffixes)
 	d.values = d.blockDecoder.RawBytes(keyspanColValues)
+}
+
+// validateBoundaryKeyIndices checks the boundary key indices, which are
+// counted by the keyspan header rather than the block header's Rows, before
+// keyspanIter uses each pair [indices[i], indices[i+1]) as unchecked rows of
+// the key columns. KeyspanBlockWriter writes 0 first and the key count last,
+// and never decreases an index: a gap or an empty span repeats the previous
+// index. It writes no keys without boundary keys.
+func (d *KeyspanDecoder) validateBoundaryKeyIndices() {
+	rows := uint64(d.blockDecoder.header.Rows)
+	n := int(d.boundaryKeysCount)
+	if n == 0 {
+		if rows != 0 {
+			panic(errors.AssertionFailedf("keyspan block has %d keys but no boundary keys", rows))
+		}
+		return
+	}
+	if first, last := d.boundaryKeyIndices.At(0), d.boundaryKeyIndices.At(n-1); first != 0 || last != rows {
+		panic(errors.AssertionFailedf("keyspan block boundary key indices span [%d, %d]; expected [0, %d]",
+			first, last, rows))
+	}
+	// A zero-width column is a constant, which the endpoint check above has
+	// fully validated, regardless of its logical count. Otherwise the column's
+	// n*width bytes lie within its page, bounding this scan. Together with the
+	// endpoints, monotonicity bounds every index by rows.
+	if d.boundaryKeyIndices.width == 0 {
+		return
+	}
+	prev := uint64(0)
+	for i := 1; i < n; i++ {
+		idx := d.boundaryKeyIndices.At(i)
+		if idx < prev {
+			panic(errors.AssertionFailedf("keyspan block boundary key index %d decreases: %d < %d", i, idx, prev))
+		}
+		prev = idx
+	}
 }
 
 // DebugString prints a human-readable explanation of the keyspan block's binary
