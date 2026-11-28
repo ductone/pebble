@@ -339,7 +339,7 @@ func (b *PrefixBytes) SetAt(it *PrefixBytesIter, i int) {
 		uintptr(rowSuffixLen))
 	// Set nextBundleOffsetIndex so that a call to SetNext can cheaply determine
 	// whether the next row is in the same bundle.
-	it.nextBundleOffsetIndex = bundleOffsetIndex + (1 << b.bundleShift) + 1
+	it.nextBundleOffsetIndex = b.bundleEndOffsetIndex(bundleOffsetIndex)
 }
 
 // SetNext updates the provided PrefixBytesIter to hold the next []byte slice in
@@ -383,7 +383,7 @@ func (b *PrefixBytes) SetNext(it *PrefixBytesIter) {
 	// next bundle.
 	bundlePrefixStart := b.rawBytes.offsets.At(it.nextBundleOffsetIndex)
 	bundlePrefixLen := rowSuffixStart - bundlePrefixStart
-	it.nextBundleOffsetIndex = it.offsetIndex + (1 << b.bundleShift)
+	it.nextBundleOffsetIndex = b.bundleEndOffsetIndex(it.offsetIndex - 1)
 
 	it.sharedAndBundlePrefixLen = it.syntheticPrefixLen + uint64(b.sharedPrefixLen) + uint64(bundlePrefixLen)
 	it.Buf = it.Buf[:it.sharedAndBundlePrefixLen+uint64(rowSuffixLen)]
@@ -401,6 +401,23 @@ func (b *PrefixBytes) SetNext(it *PrefixBytesIter) {
 		ptr,
 		unsafe.Pointer(uintptr(b.rawBytes.data)+uintptr(rowSuffixStart)),
 		uintptr(rowSuffixLen))
+}
+
+// bundleEndOffsetIndex returns the offset index of the prefix of the bundle
+// following the bundle whose prefix has offset index i. If there is no such
+// bundle it may instead return any value >= b.rawBytes.slices, which exceeds
+// every row suffix index.
+//
+//gcassert:inline
+func (b *PrefixBytes) bundleEndOffsetIndex(i int) int {
+	if bits.UintSize == 32 {
+		// The index of a bundle past the last one may not fit in an int. If
+		// 1<<bundleShift is less than slices-i, the result is at most slices.
+		if uint64(b.rawBytes.slices-i) <= uint64(1)<<b.bundleShift {
+			return b.rawBytes.slices
+		}
+	}
+	return i + 1<<b.bundleShift + 1
 }
 
 // SharedPrefix return a []byte of the shared prefix that was extracted from
@@ -569,7 +586,17 @@ func (b *PrefixBytes) Search(k []byte) (rowIndex int, isEqual bool) {
 	// Invariant: f(l-1) == false, f(u) == true.
 	k = k[len(bundlePrefix):]
 	l := 1
-	u := min(1<<b.bundleShift, b.rows-(bi-1)<<b.bundleShift)
+	var u int
+	if bits.UintSize == 64 {
+		u = min(1<<b.bundleShift, b.rows-(bi-1)<<b.bundleShift)
+	} else {
+		// On 32-bit platforms 1<<bundleShift fits in an int only if it is less
+		// than the remaining rows.
+		u = b.rows - (bi-1)<<b.bundleShift
+		if uint64(u) > uint64(1)<<b.bundleShift {
+			u = 1 << b.bundleShift
+		}
+	}
 	for l < u {
 		h := int(uint(l+u) >> 1) // avoid overflow when computing h
 		// l ≤ h < u
@@ -667,7 +694,7 @@ func prefixBytesToBinFormatter(
 	// prefixes and using dots to indicate elided data.
 	for i := 0; i < k-1; i++ {
 		endOff := pb.rawBytes.offsets.At(i + 1)
-		if i%(1+(1<<pb.bundleShift)) == 0 {
+		if uint64(i)%(1+uint64(1)<<pb.bundleShift) == 0 {
 			// This is a bundle prefix.
 			dots = strings.Repeat(".", int(blockPrefixLen))
 			f.HexBytesln(int(endOff-startOff), "data[%02d]: %s%s (bundle prefix)", i+1, dots, sliceFormatter(pb.rawBytes.At(i)))
