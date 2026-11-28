@@ -61,11 +61,11 @@ func DecodeBitmap(b []byte, off uint32, bitCount int) (bitmap Bitmap, endOffset 
 		data:     makeUnsafeUint64Decoder(b[pos:], sz>>align64Shift),
 		bitCount: bitCount,
 	}
-	nWords := (bitCount + 63) >> 6
+	nWords := bitmapWords(bitCount)
 	if rem := bitCount & 63; rem != 0 && bitmap.data.At(nWords-1)>>rem != 0 {
 		panic(errors.AssertionFailedf("bitmap has bits beyond its row count"))
 	}
-	for summary := range (nWords + 63) >> 6 {
+	for summary := range bitmapWords(nWords) {
 		var expected uint64
 		for j := range min(64, nWords-summary*64) {
 			if bitmap.data.At(summary*64+j) != 0 {
@@ -77,6 +77,14 @@ func DecodeBitmap(b []byte, off uint32, bitCount int) (bitmap Bitmap, endOffset 
 		}
 	}
 	return bitmap, uint32(end)
+}
+
+// bitmapWords returns ⌈n/64⌉, the number of 64-bit words holding n ≥ 0 bits.
+// Unlike (n+63)>>6, it cannot overflow for n close to math.MaxInt.
+//
+//gcassert:inline
+func bitmapWords(n int) int {
+	return int((uint(n) + 63) >> 6)
 }
 
 // Assert that DecodeBitmap implements DecodeFunc.
@@ -207,7 +215,7 @@ func (b Bitmap) SeekUnsetBitGE(i int) int {
 	if next := nextBitInWord(^b.data.At(wordIdx), uint(i)&63); next < 64 {
 		return wordIdx<<6 + next
 	}
-	numWords := (b.bitCount + 63) >> 6
+	numWords := bitmapWords(b.bitCount)
 	var word uint64
 	for wordIdx++; ; wordIdx++ {
 		if wordIdx >= numWords {
@@ -252,16 +260,21 @@ func (b Bitmap) SeekUnsetBitLE(i int) int {
 // summaryTableBounds returns the indexes of the bitmap words containing the
 // summary table. The summary table's words lie within [startOffset, endOffset).
 func (b Bitmap) summaryTableBounds() (startOffset, endOffset int) {
-	startOffset = (b.bitCount + 63) >> 6
-	endOffset = startOffset + (startOffset+63)>>6
+	startOffset = bitmapWords(b.bitCount)
+	endOffset = startOffset + bitmapWords(startOffset)
 	return startOffset, endOffset
 }
 
 // String returns a string representation of the entire bitmap.
 func (b Bitmap) String() string {
 	var sb strings.Builder
-	for w := 0; w < (b.bitCount+63)/64; w++ {
-		fmt.Fprintf(&sb, "%064b", b.data.At(w))
+	for w := range bitmapWords(b.bitCount) {
+		var word uint64
+		if b.data.ptr != nil {
+			// The zero bitmap encoding has no words.
+			word = b.data.At(w)
+		}
+		fmt.Fprintf(&sb, "%064b", word)
 	}
 	return sb.String()
 }
@@ -291,8 +304,8 @@ var _ ColumnWriter = (*BitmapBuilder)(nil)
 // bitmapRequiredSize returns the size of an encoded bitmap in bytes, using the
 // defaultBitmapEncoding.
 func bitmapRequiredSize(total int) int {
-	nWords := (total + 63) >> 6          // divide by 64
-	nSummaryWords := (nWords + 63) >> 6  // divide by 64
+	nWords := bitmapWords(total)
+	nSummaryWords := bitmapWords(nWords)
 	return (nWords + nSummaryWords) << 3 // multiply by 8
 }
 
@@ -374,7 +387,7 @@ func (b *BitmapBuilder) Invert(nRows int) {
 	// finished encoding any rows at all, it uses the default encoding.
 	b.minNonZeroRowCount = 1
 	// If the tail of b is sparse, fill in zeroes before inverting.
-	nBitmapWords := (nRows + 63) >> 6
+	nBitmapWords := bitmapWords(nRows)
 	for len(b.words) < nBitmapWords {
 		// We append zeros because if b.words has additional capacity, it has
 		// not been zeroed.
@@ -397,7 +410,7 @@ func (b *BitmapBuilder) Finish(col, nRows int, offset uint32, buf []byte) uint32
 	offset++
 	offset = alignWithZeroes(buf, offset, align64)
 
-	nBitmapWords := (nRows + 63) >> 6
+	nBitmapWords := bitmapWords(nRows)
 	// Truncate the bitmap to the number of words required to represent nRows.
 	// The caller may have written more bits than nRows and no longer cares to
 	// write them out.
@@ -412,7 +425,7 @@ func (b *BitmapBuilder) Finish(col, nRows int, offset uint32, buf []byte) uint32
 		b.words[nBitmapWords-1] &= (1 << i) - 1
 	}
 
-	nSummaryWords := (nBitmapWords + 63) >> 6
+	nSummaryWords := bitmapWords(nBitmapWords)
 	dest := makeUintsEncoder[uint64](buf[offset:], nBitmapWords+nSummaryWords)
 	// Copy all the words of the bitmap into the destination buffer.
 	dest.CopyFrom(0, b.words)
@@ -462,12 +475,12 @@ func bitmapToBinFormatter(f *binfmt.Formatter, tp treeprinter.Node, rows int) {
 	if aligned := align(f.RelativeOffset(), 8); aligned-f.RelativeOffset() != 0 {
 		f.HexBytesln(aligned-f.RelativeOffset(), "padding to align to 64-bit boundary")
 	}
-	bitmapWords := (rows + 63) / 64
-	for i := 0; i < bitmapWords; i++ {
+	nWords := bitmapWords(rows)
+	for i := range nWords {
 		f.Line(8).Append("b ").Binary(8).Done("bitmap word %d", i)
 	}
-	summaryWords := (bitmapWords + 63) / 64
-	for i := 0; i < summaryWords; i++ {
+	nSummaryWords := bitmapWords(nWords)
+	for i := range nSummaryWords {
 		f.Line(8).Append("b ").Binary(8).Done("bitmap summary word %d-%d", i*64, i*64+63)
 	}
 	f.ToTreePrinter(tp)
