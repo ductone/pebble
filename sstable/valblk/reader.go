@@ -214,8 +214,15 @@ func newValueBlockFetcher(
 func (f *valueBlockFetcher) FetchHandle(
 	ctx context.Context, handle []byte, _ base.BlobFileID, valLen uint32, buf []byte,
 ) (val []byte, callerOwned bool, err error) {
+	// The handle comes from an sstable value, so decode it without panicking
+	// and report corruption before opening a reader or reading any block.
+	vh, err := decodeRemainingHandle(handle)
+	if err != nil {
+		return nil, false, err
+	}
+	vh.ValueLen = valLen
 	if !f.closed {
-		val, err = f.getValueInternal(handle, valLen)
+		val, err = f.getValueInternal(vh)
 		if invariants.Enabled {
 			val = f.bufMangler.MaybeMangleLater(val)
 		}
@@ -242,7 +249,7 @@ func (f *valueBlockFetcher) FetchHandle(
 	defer f.close()
 	f.bpOpen = bp
 	var v []byte
-	v, err = f.getValueInternal(handle, valLen)
+	v, err = f.getValueInternal(vh)
 	if err != nil {
 		return nil, false, err
 	}
@@ -268,9 +275,7 @@ func (f *valueBlockFetcher) close() {
 	// implemented.
 }
 
-func (f *valueBlockFetcher) getValueInternal(handle []byte, valLen uint32) (val []byte, err error) {
-	vh := DecodeRemainingHandle(handle)
-	vh.ValueLen = valLen
+func (f *valueBlockFetcher) getValueInternal(vh Handle) (val []byte, err error) {
 	if f.vbiBlock == nil {
 		ch, err := f.bpOpen.ReadValueBlock(f.vbih.Handle)
 		if err != nil {
@@ -296,7 +301,7 @@ func (f *valueBlockFetcher) getValueInternal(handle []byte, valLen uint32) (val 
 	}
 	if f.stats.stats != nil {
 		f.stats.stats.SeparatedPointValue.CountFetched++
-		f.stats.stats.SeparatedPointValue.ValueBytesFetched += uint64(valLen)
+		f.stats.stats.SeparatedPointValue.ValueBytesFetched += uint64(vh.ValueLen)
 	}
 	return f.valueBlock[vh.OffsetInBlock : vh.OffsetInBlock+vh.ValueLen], nil
 }
