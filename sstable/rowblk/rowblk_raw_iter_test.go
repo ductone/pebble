@@ -179,3 +179,26 @@ func TestRawIterReinit(t *testing.T) {
 	require.Empty(t, forward)
 	require.Empty(t, backward)
 }
+
+// TestRawIterReverseThenSeek tests seeking after reverse iteration, and
+// switching directions afterwards, with keys of differing lengths.
+func TestRawIterReverseThenSeek(t *testing.T) {
+	blk, _ := makeRawTestBlock(t, 16, "ab1", "ab22", "b", "bcd")
+	it, err := NewRawIter(bytes.Compare, blk)
+	require.NoError(t, err)
+	key := func() string { return string(it.Key().UserKey) }
+	require.True(t, it.Last())
+	require.Equal(t, "bcd", key())
+	require.True(t, it.Prev())
+	require.Equal(t, "b", key())
+	require.True(t, it.SeekGE([]byte("ab2")))
+	require.Equal(t, "ab22", key())
+	require.True(t, it.Next())
+	require.Equal(t, "b", key())
+	require.True(t, it.Prev())
+	require.Equal(t, "ab22", key())
+	require.True(t, it.Prev())
+	require.Equal(t, "ab1", key())
+	require.True(t, it.Next())
+	require.Equal(t, "ab22", key())
+}
