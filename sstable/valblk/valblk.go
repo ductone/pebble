@@ -271,9 +271,8 @@ func DecodeRemainingHandle(src []byte) Handle {
 // decodeRemainingHandle is like DecodeRemainingHandle, but returns a corruption
 // error instead of panicking.
 func decodeRemainingHandle(src []byte) (Handle, error) {
-	// Manually inlined uvarint decoding. Saves ~25% in benchmarks. Unrolling
-	// a loop for i:=0; i<2; i++, saves ~6%. Each continuation byte is read
-	// only after checking len(src), since src may be truncated or corrupt.
+	// Manually inlined uvarint decoding. Each continuation byte is read only
+	// after checking len(src), since src may be truncated or corrupt.
 	var v uint32
 	if len(src) == 0 {
 		return Handle{}, truncatedHandleError()
