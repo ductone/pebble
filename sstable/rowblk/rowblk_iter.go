@@ -1697,8 +1697,7 @@ func (i *Iter) Describe(tp treeprinter.Node, fmtKV DescribeKV) {
 // blocks), so unlike Iter it decodes blocks using bounds-checked accesses. Init
 // validates the block's structure (see validateRawBlock), so that a malformed
 // block results in a corruption error rather than a panic. The block must not
-// be modified while the iterator is in use; if it is, accesses remain confined
-// to the block's entries, but may panic.
+// be modified while the iterator is in use.
 type RawIter struct {
 	cmp         base.Compare
 	offset      offsetInBlock
@@ -1754,13 +1753,10 @@ func (i *RawIter) entries() []byte {
 }
 
 // entryHeader decodes the header of the entry at the given offset, which must
-// be the offset of an entry in a block validated by validateRawBlock. The
-// entry's key and value are checked to lie within the entries, so callers may
-// compute their bounds as ints.
+// be the offset of an entry in a block validated by validateRawBlock.
 func (i *RawIter) entryHeader(offset offsetInBlock) rawEntryHeader {
-	entries := i.entries()
-	h, ok := decodeRawEntryHeader(entries, int(offset))
-	if !ok || uint64(h.keyStart)+uint64(h.unshared)+uint64(h.valueLen) > uint64(len(entries)) {
+	h, ok := decodeRawEntryHeader(i.entries(), int(offset))
+	if !ok {
 		panic(errors.AssertionFailedf("pebble/table: malformed block entry at offset %d", errors.Safe(offset)))
 	}
 	return h
