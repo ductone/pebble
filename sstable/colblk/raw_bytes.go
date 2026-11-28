@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
@@ -66,6 +67,12 @@ func DecodeRawBytes(b []byte, offset uint32, count int) (rawBytes RawBytes, endO
 	}
 	if count == 0 {
 		return RawBytes{}, offset
+	}
+	// The offsets table holds count+1 entries. Reject a count whose successor
+	// is not representable as an int before computing it, rather than relying
+	// on DecodeUnsafeOffsets to reject the wrapped negative row count.
+	if count == math.MaxInt {
+		panic(errors.AssertionFailedf("RawBytes slice count overflow: %d", count))
 	}
 	offsets, dataOff := DecodeUnsafeOffsets(b, offset, count+1 /* +1 offset */)
 	if uint64(dataOff) >= uint64(len(b)) {
@@ -137,9 +144,24 @@ func (b *RawBytes) ptr(offset uint32) unsafe.Pointer {
 	return unsafe.Pointer(uintptr(b.data) + uintptr(offset))
 }
 
+// Slice returns the bytes in [start, end) of the data section. The offsets
+// must be offsets of this RawBytes; DecodeRawBytes proved those offsets are
+// nondecreasing and within the data section.
+//
+// An empty slice may start at the end of the data section, which can be the
+// end of the decoded buffer when a direct caller decodes RawBytesBuilder output
+// from a buffer of exactly the encoded size. An empty result is anchored at the
+// start of the data section instead, which DecodeRawBytes proved addresses a
+// byte of the buffer, so the returned slice never points past the buffer.
+// Empty results remain non-nil with zero capacity.
+//
 //gcassert:inline
 func (b *RawBytes) Slice(start, end uint32) []byte {
-	return unsafe.Slice((*byte)(b.ptr(start)), end-start)
+	n := end - start
+	if n == 0 {
+		start = 0
+	}
+	return unsafe.Slice((*byte)(b.ptr(start)), n)
 }
 
 //gcassert:inline
