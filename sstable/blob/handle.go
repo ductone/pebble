@@ -6,7 +6,6 @@ package blob
 
 import (
 	"encoding/binary"
-	"unsafe"
 
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/redact"
@@ -109,45 +108,85 @@ func (h InlineHandle) Encode(b []byte) int {
 	return n
 }
 
+// truncatedHandleError returns the error for an encoded inline handle that
+// ends in the middle of a varint, or is missing a varint entirely.
+func truncatedHandleError() error {
+	return base.CorruptionErrorf("pebble: corrupt blob handle: truncated varint")
+}
+
+// overflowHandleError returns the error for a varint within an encoded inline
+// handle that does not fit in a uint32.
+func overflowHandleError() error {
+	return base.CorruptionErrorf("pebble: corrupt blob handle: varint overflows uint32")
+}
+
 // DecodeInlineHandlePreface decodes the blob reference index and value length
-// from the beginning of a variable-width encoded InlineHandle.
+// from the beginning of a variable-width encoded InlineHandle. It returns the
+// remainder of src following the preface.
+//
+// DecodeInlineHandlePreface never reads beyond len(src). It panics with a
+// corruption error if src is truncated or a varint does not fit in a uint32.
 func DecodeInlineHandlePreface(src []byte) (InlineHandlePreface, []byte) {
-	ptr := unsafe.Pointer(&src[0])
+	// Manually inlined uvarint decoding. Each continuation byte is read only
+	// after checking len(src), since src may be truncated or corrupt.
+	if len(src) == 0 {
+		panic(truncatedHandleError())
+	}
 	var refIdx uint32
-	if a := *((*uint8)(ptr)); a < 128 {
+	if a := src[0]; a < 128 {
 		refIdx = uint32(a)
 		src = src[1:]
-	} else if a, b := a&0x7f, *((*uint8)(unsafe.Add(ptr, 1))); b < 128 {
+	} else if len(src) < 2 {
+		panic(truncatedHandleError())
+	} else if a, b := a&0x7f, src[1]; b < 128 {
 		refIdx = uint32(b)<<7 | uint32(a)
 		src = src[2:]
-	} else if b, c := b&0x7f, *((*uint8)(unsafe.Add(ptr, 2))); c < 128 {
+	} else if len(src) < 3 {
+		panic(truncatedHandleError())
+	} else if b, c := b&0x7f, src[2]; c < 128 {
 		refIdx = uint32(c)<<14 | uint32(b)<<7 | uint32(a)
 		src = src[3:]
-	} else if c, d := c&0x7f, *((*uint8)(unsafe.Add(ptr, 3))); d < 128 {
+	} else if len(src) < 4 {
+		panic(truncatedHandleError())
+	} else if c, d := c&0x7f, src[3]; d < 128 {
 		refIdx = uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
 		src = src[4:]
+	} else if len(src) < 5 {
+		panic(truncatedHandleError())
+	} else if d, e := d&0x7f, src[4]; e > 0x0f {
+		panic(overflowHandleError())
 	} else {
-		d, e := d&0x7f, *((*uint8)(unsafe.Add(ptr, 4)))
 		refIdx = uint32(e)<<28 | uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
 		src = src[5:]
 	}
 
-	ptr = unsafe.Pointer(&src[0])
+	if len(src) == 0 {
+		panic(truncatedHandleError())
+	}
 	var valueLen uint32
-	if a := *((*uint8)(ptr)); a < 128 {
+	if a := src[0]; a < 128 {
 		valueLen = uint32(a)
 		src = src[1:]
-	} else if a, b := a&0x7f, *((*uint8)(unsafe.Add(ptr, 1))); b < 128 {
+	} else if len(src) < 2 {
+		panic(truncatedHandleError())
+	} else if a, b := a&0x7f, src[1]; b < 128 {
 		valueLen = uint32(b)<<7 | uint32(a)
 		src = src[2:]
-	} else if b, c := b&0x7f, *((*uint8)(unsafe.Add(ptr, 2))); c < 128 {
+	} else if len(src) < 3 {
+		panic(truncatedHandleError())
+	} else if b, c := b&0x7f, src[2]; c < 128 {
 		valueLen = uint32(c)<<14 | uint32(b)<<7 | uint32(a)
 		src = src[3:]
-	} else if c, d := c&0x7f, *((*uint8)(unsafe.Add(ptr, 3))); d < 128 {
+	} else if len(src) < 4 {
+		panic(truncatedHandleError())
+	} else if c, d := c&0x7f, src[3]; d < 128 {
 		valueLen = uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
 		src = src[4:]
+	} else if len(src) < 5 {
+		panic(truncatedHandleError())
+	} else if d, e := d&0x7f, src[4]; e > 0x0f {
+		panic(overflowHandleError())
 	} else {
-		d, e := d&0x7f, *((*uint8)(unsafe.Add(ptr, 4)))
 		valueLen = uint32(e)<<28 | uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
 		src = src[5:]
 	}
@@ -159,43 +198,77 @@ func DecodeInlineHandlePreface(src []byte) (InlineHandlePreface, []byte) {
 }
 
 // DecodeHandleSuffix decodes the HandleSuffix from the provided buffer.
+//
+// DecodeHandleSuffix never reads beyond len(src). It panics with a corruption
+// error if src is truncated or a varint does not fit in a uint32.
 func DecodeHandleSuffix(src []byte) HandleSuffix {
-	var vs HandleSuffix
-	ptr := unsafe.Pointer(&src[0])
-	// Manually inlined uvarint decoding. Saves ~25% in benchmarks. Unrolling
-	// a loop for i:=0; i<2; i++, saves ~6%.
-	var v uint32
-	if a := *((*uint8)(ptr)); a < 128 {
-		v = uint32(a)
-		ptr = unsafe.Add(ptr, 1)
-	} else if a, b := a&0x7f, *((*uint8)(unsafe.Add(ptr, 1))); b < 128 {
-		v = uint32(b)<<7 | uint32(a)
-		ptr = unsafe.Add(ptr, 2)
-	} else if b, c := b&0x7f, *((*uint8)(unsafe.Add(ptr, 2))); c < 128 {
-		v = uint32(c)<<14 | uint32(b)<<7 | uint32(a)
-		ptr = unsafe.Add(ptr, 3)
-	} else if c, d := c&0x7f, *((*uint8)(unsafe.Add(ptr, 3))); d < 128 {
-		v = uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
-		ptr = unsafe.Add(ptr, 4)
-	} else {
-		d, e := d&0x7f, *((*uint8)(unsafe.Add(ptr, 4)))
-		v = uint32(e)<<28 | uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
-		ptr = unsafe.Add(ptr, 5)
+	hs, err := decodeHandleSuffix(src)
+	if err != nil {
+		panic(err)
 	}
-	vs.BlockID = BlockID(v)
+	return hs
+}
 
-	if a := *((*uint8)(ptr)); a < 128 {
+// decodeHandleSuffix is like DecodeHandleSuffix, but returns a corruption error
+// instead of panicking.
+func decodeHandleSuffix(src []byte) (HandleSuffix, error) {
+	// Manually inlined uvarint decoding. Each continuation byte is read only
+	// after checking len(src), since src may be truncated or corrupt.
+	if len(src) == 0 {
+		return HandleSuffix{}, truncatedHandleError()
+	}
+	var v uint32
+	if a := src[0]; a < 128 {
 		v = uint32(a)
-	} else if a, b := a&0x7f, *((*uint8)(unsafe.Add(ptr, 1))); b < 128 {
+		src = src[1:]
+	} else if len(src) < 2 {
+		return HandleSuffix{}, truncatedHandleError()
+	} else if a, b := a&0x7f, src[1]; b < 128 {
 		v = uint32(b)<<7 | uint32(a)
-	} else if b, c := b&0x7f, *((*uint8)(unsafe.Add(ptr, 2))); c < 128 {
+		src = src[2:]
+	} else if len(src) < 3 {
+		return HandleSuffix{}, truncatedHandleError()
+	} else if b, c := b&0x7f, src[2]; c < 128 {
 		v = uint32(c)<<14 | uint32(b)<<7 | uint32(a)
-	} else if c, d := c&0x7f, *((*uint8)(unsafe.Add(ptr, 3))); d < 128 {
+		src = src[3:]
+	} else if len(src) < 4 {
+		return HandleSuffix{}, truncatedHandleError()
+	} else if c, d := c&0x7f, src[3]; d < 128 {
 		v = uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
+		src = src[4:]
+	} else if len(src) < 5 {
+		return HandleSuffix{}, truncatedHandleError()
+	} else if d, e := d&0x7f, src[4]; e > 0x0f {
+		return HandleSuffix{}, overflowHandleError()
 	} else {
-		d, e := d&0x7f, *((*uint8)(unsafe.Add(ptr, 4)))
+		v = uint32(e)<<28 | uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
+		src = src[5:]
+	}
+	blockID := BlockID(v)
+
+	if len(src) == 0 {
+		return HandleSuffix{}, truncatedHandleError()
+	}
+	if a := src[0]; a < 128 {
+		v = uint32(a)
+	} else if len(src) < 2 {
+		return HandleSuffix{}, truncatedHandleError()
+	} else if a, b := a&0x7f, src[1]; b < 128 {
+		v = uint32(b)<<7 | uint32(a)
+	} else if len(src) < 3 {
+		return HandleSuffix{}, truncatedHandleError()
+	} else if b, c := b&0x7f, src[2]; c < 128 {
+		v = uint32(c)<<14 | uint32(b)<<7 | uint32(a)
+	} else if len(src) < 4 {
+		return HandleSuffix{}, truncatedHandleError()
+	} else if c, d := c&0x7f, src[3]; d < 128 {
+		v = uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
+	} else if len(src) < 5 {
+		return HandleSuffix{}, truncatedHandleError()
+	} else if d, e := d&0x7f, src[4]; e > 0x0f {
+		return HandleSuffix{}, overflowHandleError()
+	} else {
 		v = uint32(e)<<28 | uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
 	}
-	vs.ValueID = BlockValueID(v)
-	return vs
+	return HandleSuffix{BlockID: blockID, ValueID: BlockValueID(v)}, nil
 }
