@@ -93,7 +93,12 @@ func (r *ValueFetcher) Init(fm FileMapping, rp ReaderProvider, env block.ReadEnv
 func (r *ValueFetcher) FetchHandle(
 	ctx context.Context, handle []byte, blobFileID base.BlobFileID, valLen uint32, buf []byte,
 ) (val []byte, callerOwned bool, err error) {
-	handleSuffix := DecodeHandleSuffix(handle)
+	// The handle comes from an sstable value, so decode it without panicking
+	// and report corruption before consulting any blob file.
+	handleSuffix, err := decodeHandleSuffix(handle)
+	if err != nil {
+		return nil, false, errors.Wrapf(err, "blob file %s", blobFileID)
+	}
 	vh := Handle{
 		BlobFileID: blobFileID,
 		ValueLen:   valLen,
