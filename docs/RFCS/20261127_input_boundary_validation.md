@@ -347,6 +347,9 @@ remain the columnar foundation.
    before versus 1.968 µs after; warm keyspan seeks stayed near baseline.
    Test the combined #7+#9+#11 tree and retain writer gapped/empty spans,
    bad indexes and `First/Last/SeekGE/SeekLT/Next/Prev` coverage.
+   `Layout.Describe` also calls `KeyspanDecoder.Init` directly without
+   recovering a corruption panic; converting that diagnostic call site's
+   error is a separate follow-up, not a claim of PR #11.
 8. **Direct and nested error boundaries (dependent on PR 3).**
    `ReferenceLivenessBlockDecoder.Init` executes after a no-op cache
    metadata initializer in ingest, blob rewrite, level checking and layout.
