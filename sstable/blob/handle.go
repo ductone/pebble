@@ -212,9 +212,8 @@ func DecodeHandleSuffix(src []byte) HandleSuffix {
 // decodeHandleSuffix is like DecodeHandleSuffix, but returns a corruption error
 // instead of panicking.
 func decodeHandleSuffix(src []byte) (HandleSuffix, error) {
-	// Manually inlined uvarint decoding. Saves ~25% in benchmarks. Unrolling
-	// a loop for i:=0; i<2; i++, saves ~6%. Each continuation byte is read
-	// only after checking len(src), since src may be truncated or corrupt.
+	// Manually inlined uvarint decoding. Each continuation byte is read only
+	// after checking len(src), since src may be truncated or corrupt.
 	if len(src) == 0 {
 		return HandleSuffix{}, truncatedHandleError()
 	}
