@@ -37,7 +37,9 @@ func decodeHandle(src []byte) (vh Handle, err error) {
 
 func requireCorrupt(t *testing.T, err error, reason string) {
 	t.Helper()
-	require.ErrorIs(t, err, base.ErrCorruption)
+	// errors.Is from the standard library does not see cockroachdb/errors
+	// marks, so use base.IsCorruptionError.
+	require.True(t, base.IsCorruptionError(err), "expected corruption error: %v", err)
 	require.ErrorContains(t, err, reason)
 }
 
@@ -76,7 +78,7 @@ func TestDecodeHandleBounds(t *testing.T) {
 	// before, and consume exactly their own bytes. The writer never produces
 	// them, so the round trips above cannot show this.
 	src := []byte{
-		0x85, 0x80, 0x00,             // ValueLen 5 in three bytes
+		0x85, 0x80, 0x00, // ValueLen 5 in three bytes
 		0x01,                         // BlockNum 1
 		0x80, 0x80, 0x80, 0x80, 0x00, // OffsetInBlock 0 in five bytes
 	}

@@ -39,7 +39,9 @@ func decodeInlineHandle(src []byte) (h InlineHandle, err error) {
 
 func requireCorrupt(t *testing.T, err error, reason string) {
 	t.Helper()
-	require.ErrorIs(t, err, base.ErrCorruption)
+	// errors.Is from the standard library does not see cockroachdb/errors
+	// marks, so use base.IsCorruptionError.
+	require.True(t, base.IsCorruptionError(err), "expected corruption error: %v", err)
 	require.ErrorContains(t, err, reason)
 }
 
@@ -79,9 +81,9 @@ func TestDecodeInlineHandle(t *testing.T) {
 	// before, and consume exactly their own bytes. The writer never produces
 	// them, so the round trips above cannot show this.
 	src := []byte{
-		0x81, 0x80, 0x00,             // ReferenceID 1 in three bytes
-		0x05,                         // ValueLen 5
-		0x80, 0x00,                   // BlockID 0 in two bytes
+		0x81, 0x80, 0x00, // ReferenceID 1 in three bytes
+		0x05,       // ValueLen 5
+		0x80, 0x00, // BlockID 0 in two bytes
 		0x83, 0x80, 0x80, 0x80, 0x00, // ValueID 3 in five bytes
 	}
 	preface, rem := DecodeInlineHandlePreface(withCanary(src))
