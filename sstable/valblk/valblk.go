@@ -169,7 +169,6 @@ package valblk
 import (
 	"encoding/binary"
 	"fmt"
-	"unsafe"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2/internal/base"
@@ -201,25 +200,54 @@ func EncodeHandle(dst []byte, v Handle) int {
 	return n
 }
 
+// truncatedHandleError returns the error for an encoded Handle that ends in
+// the middle of a varint, or is missing a varint entirely.
+func truncatedHandleError() error {
+	return base.CorruptionErrorf("pebble: corrupt value handle: truncated varint")
+}
+
+// overflowHandleError returns the error for a varint within an encoded Handle
+// that does not fit in a uint32.
+func overflowHandleError() error {
+	return base.CorruptionErrorf("pebble: corrupt value handle: varint overflows uint32")
+}
+
 // DecodeLenFromHandle decodes the value length from the beginning of a
-// variaible-width encoded Handle.
+// variable-width encoded Handle. It returns the remainder of src following the
+// value length.
+//
+// DecodeLenFromHandle never reads beyond len(src). It panics with a corruption
+// error if src is truncated or the varint does not fit in a uint32.
 func DecodeLenFromHandle(src []byte) (uint32, []byte) {
-	ptr := unsafe.Pointer(&src[0])
+	// Manually inlined uvarint decoding. Each continuation byte is read only
+	// after checking len(src), since src may be truncated or corrupt.
 	var v uint32
-	if a := *((*uint8)(ptr)); a < 128 {
+	if len(src) == 0 {
+		panic(truncatedHandleError())
+	}
+	if a := src[0]; a < 128 {
 		v = uint32(a)
 		src = src[1:]
-	} else if a, b := a&0x7f, *((*uint8)(unsafe.Add(ptr, 1))); b < 128 {
+	} else if len(src) < 2 {
+		panic(truncatedHandleError())
+	} else if a, b := a&0x7f, src[1]; b < 128 {
 		v = uint32(b)<<7 | uint32(a)
 		src = src[2:]
-	} else if b, c := b&0x7f, *((*uint8)(unsafe.Add(ptr, 2))); c < 128 {
+	} else if len(src) < 3 {
+		panic(truncatedHandleError())
+	} else if b, c := b&0x7f, src[2]; c < 128 {
 		v = uint32(c)<<14 | uint32(b)<<7 | uint32(a)
 		src = src[3:]
-	} else if c, d := c&0x7f, *((*uint8)(unsafe.Add(ptr, 3))); d < 128 {
+	} else if len(src) < 4 {
+		panic(truncatedHandleError())
+	} else if c, d := c&0x7f, src[3]; d < 128 {
 		v = uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
 		src = src[4:]
+	} else if len(src) < 5 {
+		panic(truncatedHandleError())
+	} else if d, e := d&0x7f, src[4]; e > 0x0f {
+		panic(overflowHandleError())
 	} else {
-		d, e := d&0x7f, *((*uint8)(unsafe.Add(ptr, 4)))
 		v = uint32(e)<<28 | uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
 		src = src[5:]
 	}
@@ -229,49 +257,84 @@ func DecodeLenFromHandle(src []byte) (uint32, []byte) {
 // DecodeRemainingHandle decodes the BlockNum and OffsetInBlock from a
 // variable-width encoded Handle, assuming the ValueLen prefix has already been
 // stripped from src.
+//
+// DecodeRemainingHandle never reads beyond len(src). It panics with a
+// corruption error if src is truncated or a varint does not fit in a uint32.
 func DecodeRemainingHandle(src []byte) Handle {
-	var vh Handle
-	ptr := unsafe.Pointer(&src[0])
-	// Manually inlined uvarint decoding. Saves ~25% in benchmarks. Unrolling
-	// a loop for i:=0; i<2; i++, saves ~6%.
-	var v uint32
-	if a := *((*uint8)(ptr)); a < 128 {
-		v = uint32(a)
-		ptr = unsafe.Add(ptr, 1)
-	} else if a, b := a&0x7f, *((*uint8)(unsafe.Add(ptr, 1))); b < 128 {
-		v = uint32(b)<<7 | uint32(a)
-		ptr = unsafe.Add(ptr, 2)
-	} else if b, c := b&0x7f, *((*uint8)(unsafe.Add(ptr, 2))); c < 128 {
-		v = uint32(c)<<14 | uint32(b)<<7 | uint32(a)
-		ptr = unsafe.Add(ptr, 3)
-	} else if c, d := c&0x7f, *((*uint8)(unsafe.Add(ptr, 3))); d < 128 {
-		v = uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
-		ptr = unsafe.Add(ptr, 4)
-	} else {
-		d, e := d&0x7f, *((*uint8)(unsafe.Add(ptr, 4)))
-		v = uint32(e)<<28 | uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
-		ptr = unsafe.Add(ptr, 5)
+	vh, err := decodeRemainingHandle(src)
+	if err != nil {
+		panic(err)
 	}
-	vh.BlockNum = v
-
-	if a := *((*uint8)(ptr)); a < 128 {
-		v = uint32(a)
-	} else if a, b := a&0x7f, *((*uint8)(unsafe.Add(ptr, 1))); b < 128 {
-		v = uint32(b)<<7 | uint32(a)
-	} else if b, c := b&0x7f, *((*uint8)(unsafe.Add(ptr, 2))); c < 128 {
-		v = uint32(c)<<14 | uint32(b)<<7 | uint32(a)
-	} else if c, d := c&0x7f, *((*uint8)(unsafe.Add(ptr, 3))); d < 128 {
-		v = uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
-	} else {
-		d, e := d&0x7f, *((*uint8)(unsafe.Add(ptr, 4)))
-		v = uint32(e)<<28 | uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
-	}
-	vh.OffsetInBlock = v
-
 	return vh
 }
 
-// DecodeHandle decodes a Handle from a variable-length encoding.
+// decodeRemainingHandle is like DecodeRemainingHandle, but returns a corruption
+// error instead of panicking.
+func decodeRemainingHandle(src []byte) (Handle, error) {
+	// Manually inlined uvarint decoding. Saves ~25% in benchmarks. Unrolling
+	// a loop for i:=0; i<2; i++, saves ~6%. Each continuation byte is read
+	// only after checking len(src), since src may be truncated or corrupt.
+	var v uint32
+	if len(src) == 0 {
+		return Handle{}, truncatedHandleError()
+	}
+	if a := src[0]; a < 128 {
+		v = uint32(a)
+		src = src[1:]
+	} else if len(src) < 2 {
+		return Handle{}, truncatedHandleError()
+	} else if a, b := a&0x7f, src[1]; b < 128 {
+		v = uint32(b)<<7 | uint32(a)
+		src = src[2:]
+	} else if len(src) < 3 {
+		return Handle{}, truncatedHandleError()
+	} else if b, c := b&0x7f, src[2]; c < 128 {
+		v = uint32(c)<<14 | uint32(b)<<7 | uint32(a)
+		src = src[3:]
+	} else if len(src) < 4 {
+		return Handle{}, truncatedHandleError()
+	} else if c, d := c&0x7f, src[3]; d < 128 {
+		v = uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
+		src = src[4:]
+	} else if len(src) < 5 {
+		return Handle{}, truncatedHandleError()
+	} else if d, e := d&0x7f, src[4]; e > 0x0f {
+		return Handle{}, overflowHandleError()
+	} else {
+		v = uint32(e)<<28 | uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
+		src = src[5:]
+	}
+	blockNum := v
+
+	if len(src) == 0 {
+		return Handle{}, truncatedHandleError()
+	}
+	if a := src[0]; a < 128 {
+		v = uint32(a)
+	} else if len(src) < 2 {
+		return Handle{}, truncatedHandleError()
+	} else if a, b := a&0x7f, src[1]; b < 128 {
+		v = uint32(b)<<7 | uint32(a)
+	} else if len(src) < 3 {
+		return Handle{}, truncatedHandleError()
+	} else if b, c := b&0x7f, src[2]; c < 128 {
+		v = uint32(c)<<14 | uint32(b)<<7 | uint32(a)
+	} else if len(src) < 4 {
+		return Handle{}, truncatedHandleError()
+	} else if c, d := c&0x7f, src[3]; d < 128 {
+		v = uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
+	} else if len(src) < 5 {
+		return Handle{}, truncatedHandleError()
+	} else if d, e := d&0x7f, src[4]; e > 0x0f {
+		return Handle{}, overflowHandleError()
+	} else {
+		v = uint32(e)<<28 | uint32(d)<<21 | uint32(c)<<14 | uint32(b)<<7 | uint32(a)
+	}
+	return Handle{BlockNum: blockNum, OffsetInBlock: v}, nil
+}
+
+// DecodeHandle decodes a Handle from a variable-length encoding. It panics with
+// a corruption error if src is truncated or a varint does not fit in a uint32.
 func DecodeHandle(src []byte) Handle {
 	valLen, src := DecodeLenFromHandle(src)
 	vh := DecodeRemainingHandle(src)
