@@ -344,3 +344,55 @@ func FuzzColumnarBlockDecode(f *testing.F) {
 		}
 	})
 }
+
+// TestDecodeColumnConfinesDecoder verifies that DecodeColumn passes each
+// decoder a buffer whose length and capacity both end at the byte following
+// the column's page, for a nonfinal page, a final page and empty pages.
+func TestDecodeColumnConfinesDecoder(t *testing.T) {
+	uintsBlock := func(rows int, cols ...[]uint64) []byte {
+		writers := make([]ColumnWriter, len(cols))
+		for i, vals := range cols {
+			w := &UintBuilder{}
+			w.Init()
+			for row, v := range vals {
+				w.Set(row, v)
+			}
+			writers[i] = w
+		}
+		return FinishBlock(rows, writers)
+	}
+	checkConfined := func(t *testing.T, data []byte, rows int) BlockDecoder {
+		t.Helper()
+		d := DecodeBlock(data, 0)
+		for col := range int(d.header.Columns) {
+			end := d.pageStart(col + 1)
+			DecodeColumn(&d, col, rows, DataTypeUint, func(b []byte, off uint32, rows int) (UnsafeUints, uint32) {
+				// The decoder may address the byte following its page, but no more.
+				if uint64(len(b)) != uint64(end)+1 || uint64(cap(b)) != uint64(end)+1 {
+					t.Fatalf("column %d: decoder buffer len %d cap %d; expected %d",
+						col, len(b), cap(b), uint64(end)+1)
+				}
+				return DecodeUnsafeUints(b, off, rows)
+			})
+		}
+		return d
+	}
+
+	t.Run("nonfinal and final pages", func(t *testing.T) {
+		data := uintsBlock(3, []uint64{1, 2, 3}, []uint64{4, 5, 6})
+		d := checkConfined(t, data, 3)
+		// Widening column 0 makes it claim bytes from column 1's page. Those
+		// bytes are within the block, but not within column 0's page.
+		data[d.pageStart(0)] = byte(makeUintEncoding(8, false))
+		expectCorruptBlock(t, func() { d.Uints(0) })
+	})
+	t.Run("empty pages", func(t *testing.T) {
+		// With zero rows every page is empty, and the final page's trailing
+		// byte is the block's version byte.
+		data := uintsBlock(0, nil, nil)
+		d := checkConfined(t, data, 0)
+		if end := d.pageStart(2); uint64(end)+1 != uint64(len(data)) {
+			t.Fatalf("final page ends at %d; expected %d", end, len(data)-1)
+		}
+	})
+}
