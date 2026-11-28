@@ -382,11 +382,16 @@ func (l *Layout) Describe(
 					return err
 				}
 				var decoder colblk.ReferenceLivenessBlockDecoder
-				decoder.Init(h.BlockData())
+				if err := decoder.InitChecked(h.BlockData()); err != nil {
+					return errors.Wrap(err, "blob reference index")
+				}
 				offset := 0
 				for i := range decoder.BlockDecoder().Rows() {
 					value := decoder.LivenessAtReference(i)
-					encs := DecodeBlobRefLivenessEncoding(value)
+					encs, err := DecodeBlobRefLivenessEncodingChecked(value)
+					if err != nil {
+						return err
+					}
 					length := len(value)
 					parent := tpNode.Childf("%05d (%d)", offset, length)
 					for _, enc := range encs {

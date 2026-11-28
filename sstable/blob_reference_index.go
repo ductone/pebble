@@ -7,7 +7,9 @@ package sstable
 import (
 	"encoding/binary"
 	"iter"
+	"math"
 
+	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/v2/internal/base"
 	"github.com/cockroachdb/pebble/v2/sstable/blob"
 )
@@ -138,29 +140,67 @@ type BlobRefLivenessEncoding struct {
 // DecodeBlobRefLivenessEncoding decodes a sequence of blob reference liveness
 // encodings from the provided buffer. Each encoding has the format:
 // <block ID> <values size> <n bytes of bitmap> [<bitmap>]
+//
+// DecodeBlobRefLivenessEncoding panics with the corruption error returned by
+// DecodeBlobRefLivenessEncodingChecked if buf is malformed. Callers decoding
+// encodings read from disk should use DecodeBlobRefLivenessEncodingChecked.
 func DecodeBlobRefLivenessEncoding(buf []byte) []BlobRefLivenessEncoding {
+	encodings, err := DecodeBlobRefLivenessEncodingChecked(buf)
+	if err != nil {
+		panic(err)
+	}
+	return encodings
+}
+
+// DecodeBlobRefLivenessEncodingChecked is like DecodeBlobRefLivenessEncoding,
+// but returns a corruption error if an encoding is truncated, a field does not
+// fit its type, or a bitmap is malformed (see validateRunLengthBitmap). The
+// returned bitmaps may be passed to IterSetBitsInRunLengthBitmap.
+func DecodeBlobRefLivenessEncodingChecked(buf []byte) ([]BlobRefLivenessEncoding, error) {
 	var encodings []BlobRefLivenessEncoding
 	for len(buf) > 0 {
 		var enc BlobRefLivenessEncoding
 		var n int
 
 		blockIDVal, n := binary.Uvarint(buf)
+		if n <= 0 {
+			return nil, base.CorruptionErrorf("cannot decode block ID from buf %x", buf)
+		}
 		buf = buf[n:]
+		if blockIDVal > math.MaxUint32 {
+			return nil, base.CorruptionErrorf("blob reference liveness block ID %d overflows uint32", blockIDVal)
+		}
 		enc.BlockID = blob.BlockID(blockIDVal)
 
 		valuesSizeVal, n := binary.Uvarint(buf)
+		if n <= 0 {
+			return nil, base.CorruptionErrorf("cannot decode values size from buf %x", buf)
+		}
 		buf = buf[n:]
+		if valuesSizeVal > math.MaxInt {
+			return nil, base.CorruptionErrorf("blob reference liveness values size %d overflows int", valuesSizeVal)
+		}
 		enc.ValuesSize = int(valuesSizeVal)
 
 		bitmapSizeVal, n := binary.Uvarint(buf)
+		if n <= 0 {
+			return nil, base.CorruptionErrorf("cannot decode bitmap size from buf %x", buf)
+		}
 		buf = buf[n:]
+		if bitmapSizeVal > uint64(len(buf)) {
+			return nil, base.CorruptionErrorf("blob reference liveness bitmap size %d exceeds the %d remaining bytes",
+				bitmapSizeVal, len(buf))
+		}
 		enc.BitmapSize = int(bitmapSizeVal)
 
 		// The bitmap takes up the remaining bitmapSize bytes for this encoding.
 		enc.Bitmap = buf[:enc.BitmapSize]
 		buf = buf[enc.BitmapSize:]
+		if err := validateRunLengthBitmap(enc.Bitmap); err != nil {
+			return nil, errors.Wrapf(err, "blob reference liveness block %d", enc.BlockID)
+		}
 
 		encodings = append(encodings, enc)
 	}
-	return encodings
+	return encodings, nil
 }
