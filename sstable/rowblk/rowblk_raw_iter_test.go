@@ -48,7 +48,8 @@ func exerciseRawIter(it *RawIter) (forward, backward []string) {
 	it.Prev()
 	it.Next()
 	it.Next()
-	it.Describe(treeprinter.New(), func(io.Writer, *base.InternalKey, []byte, KVEncoding) {})
+	// Describe adds a child per entry, so give it a non-root node.
+	it.Describe(treeprinter.New().Child("raw-iter"), func(io.Writer, *base.InternalKey, []byte, KVEncoding) {})
 	return forward, backward
 }
 
