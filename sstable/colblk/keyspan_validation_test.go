@@ -174,9 +174,19 @@ func TestKeyspanDecoderInitBoundaryIndices(t *testing.T) {
 		})
 	}
 	t.Run("extra-column", func(t *testing.T) {
+		// A sixth column header overlaps the first column's page, so v2's
+		// BlockDecoder.Init rejects the page offsets before the keyspan
+		// column-count check runs.
 		mutated := slices.Clone(data)
 		binary.LittleEndian.PutUint16(mutated[keyspanHeaderSize+1:], keyspanColumnCount+1)
-		requireKeyspanBlockRejected(t, mutated, "keyspan block has 6 columns; expected 5")
+		requireKeyspanBlockRejected(t, mutated, "column 0 starts outside its page")
+	})
+	t.Run("missing-column", func(t *testing.T) {
+		// With four columns every page offset remains valid, so BlockDecoder.Init
+		// accepts the block and the keyspan column-count check rejects it.
+		mutated := slices.Clone(data)
+		binary.LittleEndian.PutUint16(mutated[keyspanHeaderSize+1:], keyspanColumnCount-1)
+		requireKeyspanBlockRejected(t, mutated, "keyspan block has 4 columns; expected 5")
 	})
 	t.Run("keys-without-boundaries", func(t *testing.T) {
 		// Encode key rows without adding a span, so the boundary columns are
