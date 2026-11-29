@@ -254,9 +254,7 @@ const canaryIterCapacity = 32
 // newCanaryPrefixBytesIter returns a PrefixBytesIter whose buffer has
 // canaryIterCapacity bytes of capacity, and the canary-filled backing array the
 // buffer was carved from.
-func newCanaryPrefixBytesIter(
-	t *testing.T, syntheticPrefix string,
-) (*PrefixBytesIter, []byte) {
+func newCanaryPrefixBytesIter(t *testing.T, syntheticPrefix string) (*PrefixBytesIter, []byte) {
 	backing := bytes.Repeat([]byte{0xA5}, canaryIterCapacity+32)
 	it := &PrefixBytesIter{Buf: backing[:0:canaryIterCapacity]}
 	it.Init(canaryIterCapacity-1, block.SyntheticPrefix(syntheticPrefix))
