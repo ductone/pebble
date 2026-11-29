@@ -262,6 +262,17 @@ ingest/level-checker liveness callers. The integration revision is a candidate
 until its v2 tests and C1 consumers pass; neither a master PR nor a source
 diff proves the C1 vendor pin works.
 
+The fork's `c1-integration-input-boundaries-v2-next` branch is a tested v2
+integration candidate, not a substitute for the independent master PRs. Its
+new checks preserve v2 signatures, but master benchmarks do not measure the
+combined v2 hot paths; characterize those separately. On 386, the inherited
+v2 PrefixBytes constructor still rejects sufficiently large single bundles
+with encoded shifts 31/32 even though a 64-bit writer can emit them. The
+new saturating bundle arithmetic does not remove that compatibility gate.
+Treat this as a separate valid-input portability follow-up requiring 386
+runtime tests, not as proof of a memory-bounds failure or a reason to weaken
+the checks already exercised on arm64.
+
 ## Source-backed follow-up slices
 
 These are candidate fork PRs, not claims that source inspection has reproduced
