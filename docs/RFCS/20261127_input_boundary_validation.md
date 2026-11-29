@@ -484,6 +484,12 @@ real reader-open test.
   workload or cold-load measurement. Keep the seek cost visible for a focused
   follow-up; require a source-backed, measured alternative before making the
   unsafe-bounds checks more complex solely to chase a few percent.
+  First isolate the `RawBytes.Slice` guard in a one-change benchmark; lost
+  inlining alone does not attribute the seek cost. Keep its exact-end empty
+  slice anchor. A start-zero-only accessor could retain the general contract;
+  moving the guard into `DecodeRawBytes` instead would reject exact-size
+  direct buffers and requires a full caller audit and explicit contract change.
+  Neither speculative change gates the bounds fix or C1 review.
 - Preserve iteration speed and avoid extra steady-state allocations. Prefer
   one-time constructor validation; use per-row checks only after measuring
   a cold-read regression and proving every dependent path. No initialization
