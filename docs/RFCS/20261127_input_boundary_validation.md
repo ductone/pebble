@@ -249,6 +249,19 @@ port only missing, relevant fixes onto its integration line and test that port
 independently. Track the fork's release delta and exit separately. Code review
 and technical CI never grant merge authority.
 
+For the C1 replace, include every applicable safety slice in one tested v2
+integration revision rather than copying the master module. Existing v2
+patches already cover portions of the master stack; port missing behavior
+without re-implementing an equivalent check. C1's Baton SDK does not override
+`ValueSeparationPolicy`: although its default disables writing separated
+values, it does not set `TargetGarbageRatio >= 1`, the condition that disables
+rewrites. A supplied database with blob files may therefore reach the
+liveness decoder through blob-file rewrite. Keep that v2-specific path in the
+integration test plan, while omitting master-only tiering and nonexistent v2
+ingest/level-checker liveness callers. The integration revision is a candidate
+until its v2 tests and C1 consumers pass; neither a master PR nor a source
+diff proves the C1 vendor pin works.
+
 ## Source-backed follow-up slices
 
 These are candidate fork PRs, not claims that source inspection has reproduced
