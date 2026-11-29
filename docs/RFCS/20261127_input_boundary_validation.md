@@ -476,6 +476,14 @@ real reader-open test.
   count: a zero-width mapping can claim billions of IDs in a small block.
   Any one-time index must first derive its count from encoded bytes and
   account for its retained heap. Neither optimization gates the bounds fix.
+  The combined v2 candidate was also compared against its preceding `e9ad`
+  pin in eight interleaved arm64 benchmark rounds. Warm sequential iteration,
+  `RawBytes.At`, and PrefixBytes iteration were within noise and allocation
+  counts did not change. Low-noise column-block seeks rose 3.4–5.5%, keyspan
+  `Next` 2.9–4.1%, and metadata `PropertiesLoad` 3.8%. This is not a C1
+  workload or cold-load measurement. Keep the seek cost visible for a focused
+  follow-up; require a source-backed, measured alternative before making the
+  unsafe-bounds checks more complex solely to chase a few percent.
 - Preserve iteration speed and avoid extra steady-state allocations. Prefer
   one-time constructor validation; use per-row checks only after measuring
   a cold-read regression and proving every dependent path. No initialization
